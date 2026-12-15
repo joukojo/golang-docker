@@ -21,6 +21,9 @@ env:
 jobs:
   validate:
     runs-on: ubuntu-latest
+    outputs:
+      tags: ${{ steps.meta_nightly.outputs.tags || steps.meta_release.outputs.tags }}
+      labels: ${{ steps.meta_nightly.outputs.labels || steps.meta_release.outputs.labels }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -33,63 +36,6 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: bash scripts/validate-release.sh "$RELEASE_TAG"
 
-  smoke:
-    needs: validate
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    strategy:
-      matrix:
-        arch: [amd64, arm64]
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Build smoke-test image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          pull: true
-          load: true
-          platforms: linux/${{ matrix.arch }}
-          tags: golang-smoke:local
-          cache-from: type=gha,scope=${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
-
-      - name: Smoke-test image
-        run: sh scripts/smoke-test.sh golang-smoke:local linux/${{ matrix.arch }}
-
-  docker:
-    needs: smoke
-    if: github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
-    outputs:
-      release_digest: ${{ steps.push_release.outputs.digest }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@v4
-
-
-      # ---- Log in to Docker Hub ----
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      # ---------- Nightly (develop) ----------
       - name: Docker meta (nightly)
         id: meta_nightly
         if: github.ref == 'refs/heads/develop'
@@ -106,20 +52,6 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.created={{date 'YYYY-MM-DDTHH:mm:ssZ'}}
 
-      - name: Build & push (nightly)
-        if: github.ref == 'refs/heads/develop'
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          pull: true
-          push: true
-          platforms: linux/amd64,linux/arm64
-          tags: ${{ steps.meta_nightly.outputs.tags }}
-          labels: ${{ steps.meta_nightly.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      # ---------- Release (tag) ----------
       - name: Docker meta (release)
         id: meta_release
         if: startsWith(github.ref, 'refs/tags/')
@@ -128,7 +60,7 @@ jobs:
           images: |
             ${{ env.DOCKERHUB_IMAGE }}
           tags: |
-            # v1.27.3 publishes the image tag 1.27.3.
+            # v1.27.5 publishes the image tag 1.27.5.
             type=semver,pattern={{version}}
             # Stable releases also update latest.
             type=raw,value=latest
@@ -138,19 +70,108 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.created={{date 'YYYY-MM-DDTHH:mm:ssZ'}}
 
-      - name: Build & push (release)
-        id: push_release
-        if: startsWith(github.ref, 'refs/tags/')
+  smoke:
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Install regctl
+        run: go install github.com/regclient/regclient/cmd/regctl@v0.12.0 && echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: v0.77.0
+
+      - name: Exercise security gate and digest promotion
+        if: matrix.arch == 'amd64'
+        run: bash scripts/test-gate.sh
+
+      - name: Build final OCI image
         uses: docker/build-push-action@v7
         with:
           context: .
           pull: true
-          push: true
-          platforms: linux/amd64,linux/arm64
-          tags: ${{ steps.meta_release.outputs.tags }}
-          labels: ${{ steps.meta_release.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          no-cache: true
+          provenance: false
+          platforms: linux/${{ matrix.arch }}
+          labels: ${{ needs.validate.outputs.labels }}
+          outputs: type=oci,dest=candidate/image,tar=false
+
+      - name: Generate SBOM and scan for critical vulnerabilities
+        run: bash scripts/scan.sh candidate/image ${{ matrix.arch }} reports
+
+      - name: Preserve security reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: security-${{ matrix.arch }}
+          path: reports/
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Test the scanned image
+        if: "!cancelled() && hashFiles('reports/descriptor.json') != ''"
+        shell: bash
+        run: |
+          digest=$(jq -er .digest reports/descriptor.json)
+          regctl image export --name golang-smoke:local "ocidir://candidate/image@$digest" | docker load
+          sh scripts/smoke-test.sh golang-smoke:local linux/${{ matrix.arch }}
+          cp reports/descriptor.json candidate/
+
+      - name: Save verified image for publication
+        if: success() && needs.validate.outputs.tags != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: candidate-${{ matrix.arch }}
+          path: candidate/
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+
+  docker:
+    needs: [validate, smoke]
+    if: success() && needs.validate.outputs.tags != ''
+    runs-on: ubuntu-latest
+    outputs:
+      release_digest: ${{ steps.publish.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install regctl
+        run: go install github.com/regclient/regclient/cmd/regctl@v0.12.0 && echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@v8
+        with:
+          name: candidate-amd64
+          path: verified/amd64
+      - uses: actions/download-artifact@v8
+        with:
+          name: candidate-arm64
+          path: verified/arm64
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Publish verified manifests
+        id: publish
+        env:
+          TAGS: ${{ needs.validate.outputs.tags }}
+        run: |
+          digest=$(bash scripts/publish.sh "$DOCKERHUB_IMAGE" "$TAGS" verified)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
   release:
     needs: docker

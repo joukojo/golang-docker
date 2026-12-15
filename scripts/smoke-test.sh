@@ -34,3 +34,10 @@ go build -o smoke main.go
 test "$(./smoke)" = 'Go smoke test passed'
 echo 'Image smoke tests passed'
 EOF
+
+docker run --rm -i --user root "$@" sh -eu <<'EOF'
+export LC_ALL=C
+apt-get update -o APT::Update::Error-Mode=any
+summary=$(apt-get -s dist-upgrade)
+echo "$summary"
+echo "$summary" | grep -Eq '^0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded\.'
